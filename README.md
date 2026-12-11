@@ -1,25 +1,22 @@
 # MasVital · Plataforma de transformación digital (tenant)
 
-> **Negocio recién abierto · Cali, Colombia.** MasVital es el segundo tenant de la plataforma `MotoShop / MasVital`. Comparte el mismo backend FastAPI, el mismo frontend Next.js PWA y la misma infraestructura $0/mes — solo cambia el origen del dato (su propio MySQL local) y un archivo DuckDB en R2 que lo identifica como tenant.
+> **Tenant MasVital · Cali, Colombia.** MasVital comparte el backend FastAPI, el frontend multi-tenant `frontfambus` y la infraestructura con MotoShop. Su operación de datos vive en este repo; la API transaccional y la analítica común viven en `motoshopData`.
 
 > **Documentos vivos del proyecto.** Estado al día: [`SEGUIMIENTO.md`](SEGUIMIENTO.md) · Backlog del PO: [`PENDIENTES.md`](PENDIENTES.md) · Sprint M3 (este repo): [`docs/sprint-m3-onboarding.md`](docs/sprint-m3-onboarding.md) · Plan canónico multi-tenant: [`motoshopData/docs/plan-multi-tenant.md`](https://github.com/javierportillar/motoshopData/blob/main/docs/plan-multi-tenant.md).
 
-```
-POS MasVital (Windows, MySQL local)  ───►  Pipeline ETL (DuckDB)  ───►  Cloudflare R2
-                                                                              │ key: masvital_gold.duckdb
-                                                                              ▼
-                                                                  ┌──────────────────────┐
-                                                                  │  API FastAPI         │  ←── Render free
-                                                                  │  (api.fragloesja.uk) │      compartido con MotoShop
-                                                                  │  X-Tenant: masvital  │
-                                                                  └────────┬─────────────┘
-                                                                           │
-                                          ┌────────────────────────────────┼─────────────────────┐
-                                          ▼                                ▼                     ▼
-                                   PWA Next.js                      Bot Telegram          OpenCode Zen
-                                  (Vercel free)                    (briefing diferido)      (LLM)
-                                          │                        (activa @ 30 días)
-                                       Gerente
+```mermaid
+flowchart LR
+    USER["Personal y gerente"] --> WEB["frontfambus<br/>PWA en Vercel"]
+    WEB -->|"X-Tenant: masvital · BI"| CLOUD["FastAPI compartido<br/>Render"]
+    WEB -->|"POS · nodo del tenant"| TUNNEL["Cloudflare Tunnel<br/>masvital-local"]
+    TUNNEL --> API["FastAPI local<br/>código en motoshopData"]
+    API <--> MYSQL[("sgHermes MySQL<br/>MasVital")]
+    API --> BANK["Worker Bancolombia<br/>en el nodo local"]
+    MYSQL -->|"SELECT-only · cada 30 min"| ETL["Pipeline<br/>masvitalData"]
+    ETL --> GOLD[("masvital_gold.duckdb")]
+    GOLD -->|"gold + metrics + runs"| R2[("Cloudflare R2")]
+    R2 --> CLOUD
+    WEB -->|"foto opcional"| STORAGE[("Supabase Storage<br/>privado")]
 ```
 
 ---
@@ -28,7 +25,7 @@ POS MasVital (Windows, MySQL local)  ───►  Pipeline ETL (DuckDB)  ──
 
 1. [Visión](#2--visión)
 2. [Por qué este repo existe separado](#3--por-qué-este-repo-existe-separado)
-3. [Arquitectura — vista completa](#4--arquitectura--vista-completa)
+3. [Arquitectura — conexión de los tres repositorios](#4--arquitectura--conexión-de-los-tres-repositorios)
 4. [Stack tecnológico](#5--stack-tecnológico)
 5. [Componentes](#6--componentes)
    - [PC Windows MasVital · origen del dato](#61--pc-windows-masvital--origen-del-dato)
@@ -37,7 +34,7 @@ POS MasVital (Windows, MySQL local)  ───►  Pipeline ETL (DuckDB)  ──
    - [Backend · FastAPI multi-tenant](#64--backend--fastapi-multi-tenant)
    - [Frontend · Next.js 14 PWA con tenant picker](#65--frontend--nextjs-14-pwa-con-tenant-picker)
    - [Capa IA · degradación elegante con poco histórico](#66--capa-ia--degradación-elegante-con-poco-histórico)
-   - [Telegram bot · activa a los 30 días](#67--telegram-bot--activa-a-los-30-días)
+   - [Telegram bot · configuración actual](#67--telegram-bot--configuración-actual)
    - [Auto-deploy · GitHub Actions](#68--auto-deploy--github-actions)
 6. [Features habilitadas vs diferidas](#7--features-habilitadas-vs-diferidas)
 7. [Modelo de datos](#8--modelo-de-datos)
@@ -61,20 +58,19 @@ POS MasVital (Windows, MySQL local)  ───►  Pipeline ETL (DuckDB)  ──
 | Las ventas del día solo las ve el dueño desde el PC físico. | El gerente ve KPIs del día desde el celular en cualquier lugar. |
 | Para saber qué hay en inventario hay que mirar bodega física o reportes manuales. | Dashboard de inventario por bodega + búsqueda híbrida (sinónimos + embeddings) del catálogo. |
 | Buscar un producto requiere saber el nombre exacto. | Búsqueda inteligente: "amortiguador" encuentra "AMORTIG TRAS" aunque el nombre sea distinto. |
-| No hay forma de hacer preguntas sobre el negocio sin saber SQL. | Chat con IA: "¿cuánto vendí esta semana?" responde en segundos con cero alucinación (tools tipadas). |
-| El briefing diario no existe — el dueño revisa cuando puede. | A los 30 días de histórico se activa el briefing automático por Telegram a las 06:00. |
+| No hay forma de hacer preguntas sobre el negocio sin saber SQL. | Chat con IA: las herramientas consultan datos del tenant y avisan cuando falta histórico. |
+| El briefing puede quedar sin entregar si faltan las variables de Telegram. | El job diario está habilitado en la configuración del tenant; la entrega requiere `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID_MASVITAL` en Render. |
 
-**Lo que MasVital NO hace (todavía):**
+**Estado de features en `tenants.yaml`:**
 
-| Feature | Por qué espera | Habilita cuando |
-|---|---|---|
-| ABC, productos dormidos | Requiere ≥30 días de histórico para clasificación con sentido | día 30 |
-| Cohortes de clientes | Requiere ≥3 meses para ver retención | día 90 |
-| Forecast por categoría | Requiere ≥6 meses para que el modelo tenga señal | día 180 |
-| Drift de demanda | Requiere baseline de ≥6 meses | día 180 |
-| Plan de compras automatizado | Requiere forecast funcional | día 180 |
+| Estado en `tenants.yaml` | Features de MasVital |
+|---|---|
+| Habilitadas | `products`, `stock`, `sales`, `ventas-summary`, `ventas-daily`, `inventario`, `decisiones`, `analisis`, `chat-ia`, `briefing-diario`, `pipeline-observability`, `expiry-lots`, `bank-reconciliation`; también `erp.enabled: true`. |
+| Deshabilitadas para MasVital | `abc`, `dormidos`, `cohortes`, `drift`, `forecast`, `plan-compras`, `vendedores`. Su activación depende de los datos y de la decisión operativa del tenant. |
 
-El sistema NO modifica el POS productivo de MasVital — solo lee con un usuario MySQL `api_read` SELECT-only.
+`briefing.activo` está en `true` en `tenants.yaml`. La configuración tiene `telegram_chat_id_gerente: null`; la API usa las variables `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID_MASVITAL` en Render. No se da por confirmada la entrega hasta validar esas variables y una ejecución real.
+
+**Las dos rutas de MySQL tienen permisos distintos:** el pipeline de `masvitalData` solo lee con `api_read` (SELECT-only); el POS web usa la API local del ERP para registrar ventas, caja y anulaciones en la misma base de `sgHermes`. El pipeline no escribe en MySQL.
 
 ---
 
@@ -91,79 +87,38 @@ Este repo solo tiene lo que el PC Windows MasVital necesita.
 | Razón | Detalle |
 |---|---|
 | Aislamiento operativo | El PC de MasVital es independiente del PC de MotoShop. Cada uno tiene su `.env`, su Task Scheduler, su Auto-Pull. |
-| Mínimo riesgo de leak | El PC MasVital nunca ve el código backend completo ni credenciales de MotoShop. Solo lo necesario para su tenant. |
+| Separación por tenant | El ETL y los secretos del PC se configuran para `masvital`; la API compartida valida `X-Tenant` y el acceso del JWT. |
 | Independencia de despliegue | Bug en pipeline MasVital no bloquea deploys de MotoShop. |
 | Audit trail | Cada commit acá es operación de MasVital. Mezclar repos diluye trazabilidad. |
 
 ---
 
-## 4 · Arquitectura — vista completa
+## 4 · Arquitectura — conexión de los tres repositorios
 
 ```mermaid
-flowchart TB
-    subgraph WIN_MS["PC Windows MasVital (en el negocio)"]
-        POS[POS MasVital<br/>MySQL local]
-        TASK[Task Scheduler<br/>cron cada 30 min]
-        PIPE[Pipeline Python<br/>pipeline/run_all.py<br/>TENANT=masvital]
-        DB_LOCAL[(masvital_gold.duckdb<br/>local en el PC)]
-        AUTO[auto_pull_and_apply.ps1<br/>cron 5 min]
+flowchart LR
+    subgraph REPOS["Código: tres repositorios"]
+        FRONT["frontfambus<br/>PWA Next.js"]
+        BACK["motoshopData<br/>FastAPI compartida + ERP local"]
+        DATA["masvitalData<br/>ETL + operación Windows MasVital"]
     end
 
-    subgraph CF["Cloudflare R2 (free tier · compartido)"]
-        R2[(Bucket motoshop-gold<br/>├─ motoshop_gold.duckdb<br/>└─ masvital_gold.duckdb)]
-    end
+    USER["Usuario"] --> FRONT
+    FRONT -->|"dashboards · JWT + X-Tenant"| CLOUD["FastAPI analítica<br/>Render"]
+    CLOUD -->|"lee artefactos del tenant"| R2[("Cloudflare R2<br/>gold · metrics · pipeline runs")]
 
-    subgraph RENDER["Render (free tier · compartido)"]
-        API[FastAPI multi-tenant<br/>api.fragloesja.uk<br/>get_tenant X-Tenant]
-        DB_CACHE[(/tmp/masvital_gold.duckdb<br/>bootstrap desde R2)]
-        SQLITE[(SQLite local<br/>tabla tenant=masvital)]
-    end
+    FRONT -->|"POS · vía proxy y túnel del tenant"| ERP["FastAPI ERP local<br/>en nodo MasVital"]
+    ERP -->|"ventas · caja · anulaciones"| MYSQL[("sgHermes MySQL<br/>MasVital")]
+    FRONT -->|"foto opcional"| STORAGE[("Supabase Storage<br/>privado")]
 
-    subgraph VERCEL["Vercel (free tier · compartido)"]
-        WEB[Next.js 14 PWA<br/>app.fragloesja.uk<br/>tenant picker post-login]
-    end
+    MYSQL -->|"SELECT-only · cada 30 min"| ETL["Pipeline en masvitalData"]
+    ETL -->|"construye gold, metrics y runs"| LOCAL["DuckDB local"]
+    LOCAL -->|"sube artefactos"| R2
 
-    subgraph GH["GitHub Actions (free · compartido)"]
-        CI_BRIEF[briefing-daily.yml<br/>itera por tenant<br/>activa.briefing flag]
-        CI_DEPLOY[vercel-deploy.yml<br/>on push motoshopData]
-    end
-
-    subgraph EXT["Servicios externos"]
-        TG[Telegram Bot API]
-        HF[HuggingFace Inference API<br/>embeddings 384d]
-        OCZ[OpenCode Zen LLM]
-    end
-
-    POS -->|Task Scheduler<br/>SELECT-only| TASK
-    TASK --> PIPE
-    PIPE -->|construye<br/>bronze→silver→gold| DB_LOCAL
-    DB_LOCAL -->|upload_duckdb_to_r2.py<br/>S3 PutObject| R2
-    AUTO -->|git pull masvitalData| WIN_MS
-
-    R2 -->|boto3 download<br/>cold-start o refresh| DB_CACHE
-    API <--> DB_CACHE
-    API <--> SQLITE
-
-    WEB <-->|HTTPS<br/>JWT + X-Tenant: masvital| API
-    CI_BRIEF -->|HTTP POST<br/>cuando briefing.activo| API
-    API -->|HTTPS POST| TG
-    TG -->|Telegram| GERENTE[Gerente MasVital]
-
-    API -->|httpx| HF
-    API -->|httpx| OCZ
-
-    CI_DEPLOY -->|vercel CLI<br/>opera sobre motoshopData| WEB
-
-    classDef windows fill:#0078D4,color:#fff
-    classDef cloud fill:#F38020,color:#fff
-    classDef vercel fill:#000,color:#fff
-    classDef render fill:#46E3B7,color:#000
-    classDef ext fill:#16A34A,color:#fff
-    class WIN_MS windows
-    class CF cloud
-    class VERCEL vercel
-    class RENDER render
-    class EXT ext
+    FRONT -. "deploy nativo desde main" .-> VERCEL["Vercel"]
+    BACK -. "backend compartido" .-> CLOUD
+    BACK -. "código ERP" .-> ERP
+    DATA -. "auto-pull del nodo" .-> ETL
 ```
 
 ---
@@ -177,11 +132,12 @@ Lo único específico de MasVital es:
 | Pieza | Específico de MasVital |
 |---|---|
 | Origen del dato | POS local del PC Windows MasVital (MySQL) |
-| Object key en R2 | `masvital_gold.duckdb` |
-| Path local DuckDB | `/tmp/masvital_gold.duckdb` (en Render) y `C:\...\masvital_gold.duckdb` (en el PC) |
+| Artefactos R2 | `masvital_gold.duckdb`, `masvital_metrics.duckdb`, `masvital_pipeline_runs.duckdb` |
+| Path local DuckDB | `LOCAL_DB_PATH` en el PC y `/tmp/masvital_gold.duckdb` en Render |
 | Header de requests | `X-Tenant: masvital` |
-| Telegram chat (gerente) | A definir cuando se active el briefing |
-| Features habilitadas | Subset hasta acumular histórico (ver §7) |
+| Telegram | `TELEGRAM_BOT_TOKEN` + `TELEGRAM_CHAT_ID_MASVITAL` en Render; falta validar una entrega real |
+| ERP local | `erp.enabled: true` en `tenants.yaml`; comparte el código FastAPI de `motoshopData` |
+| Features habilitadas | Lista del tenant en `motoshopData/motoshop-app/api/tenants.yaml` (ver §7) |
 
 ---
 
@@ -191,7 +147,7 @@ Lo único específico de MasVital es:
 
 > **Política operativa.** Todo lo del PC Windows lo opera el rol **Dev W**. El PO NO toca el PC. Dev Back tampoco — solo deja código en este repo para que Dev W lo despliegue.
 
-**Hardware esperado.** PC Windows 10/11. Tiene el POS de MasVital instalado y su MySQL local. Recién abrió → poca data acumulada al inicio.
+**Hardware.** PC Windows 10/11 con el POS de MasVital y su MySQL local. El pipeline y las tareas programadas ya están instalados; ver el estado operativo en [`PENDIENTES.md`](PENDIENTES.md).
 
 **Lo que vive en el PC (todo bajo la ruta acordada, ej. `C:\Users\MasVital\Documents\masvitalData`):**
 
@@ -200,9 +156,10 @@ Lo único específico de MasVital es:
 | Pipeline ETL | `pipeline/run_all.py` | Lee MySQL local → genera DuckDB con bronze/silver/gold. Parametrizado por `TENANT=masvital`. |
 | Refresh script | `infra/refresh.ps1` | Wrapper PowerShell: corre pipeline + sube a R2. |
 | Auto-pull | `infra/auto_pull_and_apply.ps1` | Cada 5 min, `git fetch + pull` si hay commits nuevos. |
-| Task Scheduler | (Windows nativo) | Dispara `refresh.ps1` cada 30 min entre 07:00-19:30 hora local. |
+| Task Scheduler | (Windows nativo) | Dispara `refresh.ps1`; ventana y frecuencias están en `infra/setup_scheduled_tasks.ps1`. |
 | Backup MySQL | `infra/backup_mysql.ps1` | Snapshot diario del MySQL — protección operativa. |
-| Health probe | `infra/check_health.ps1` | Verifica API arriba + datos frescos. |
+| DuckDB de métricas | `scripts/build_metrics_duckdb.py` | Construye el artefacto compacto a partir del gold. |
+| Publicador R2 | `scripts/upload_duckdb_to_r2.py` | Publica gold, metrics y pipeline runs con las claves del tenant. |
 | Logs | `infra/logs/refresh_*.log` | Bitácora del pipeline. |
 
 **Usuario MySQL de lectura.** Mismo patrón que MotoShop:
@@ -212,34 +169,35 @@ CREATE USER 'api_read'@'localhost' IDENTIFIED BY '...';
 GRANT SELECT ON <basededatos_masvital>.* TO 'api_read'@'localhost';
 ```
 
-El POS de MasVital sigue usando su propio usuario con permisos completos. El pipeline JAMÁS escribe al MySQL productivo.
+El pipeline se conecta con `api_read`, usuario MySQL de solo lectura. El ERP web usa una ruta separada con el usuario de escritura de la aplicación para registrar ventas, caja y anulaciones. El pipeline nunca modifica MySQL.
 
-**Flujo operativo cada 30 minutos:**
+**Flujo de actualización programada:**
 
 ```
-07:00 ─┐
-07:30  │
-08:00  │   Task Scheduler dispara refresh.ps1
-...    │   ├─ python pipeline/run_all.py
-19:00  │   │  ├─ MySQL → bronze (DuckDB en memoria)
-19:30 ─┘   │  ├─ bronze → silver (limpieza, business_date, dedup)
+Ventana programada por Task Scheduler
+           ├─ refresh.ps1 ejecuta pipeline/run_all.py
+           │  ├─ MySQL → bronze (DuckDB)
+           │  ├─ bronze → silver (limpieza, business_date, dedup)
            │  └─ silver → gold (marts habilitados para MasVital)
-           ├─ python scripts/upload_duckdb_to_r2.py
-           │  └─ boto3 put_object → masvital_gold.duckdb en R2
+           ├─ scripts/upload_duckdb_to_r2.py
+           │  ├─ publica masvital_gold.duckdb
+           │  ├─ construye y publica masvital_metrics.duckdb
+           │  └─ publica masvital_pipeline_runs.duckdb
+           ├─ solicita refresh de caché a la API compartida
            └─ Log resultado en infra/logs/
 ```
 
 ### 6.2 · Pipeline ETL · Bronze → Silver → Gold
 
-Mismo pipeline genérico que MotoShop, parametrizado por env vars. Vive en `pipeline/` de este repo (lo puebla Dev Back en Sprint M3.3).
+Pipeline parametrizado por `TENANT=masvital` y variables de entorno. Vive y se opera en `pipeline/` de este repo; M3.3 y la puesta en marcha del PC están cerrados según [`PENDIENTES.md`](PENDIENTES.md).
 
 **Etapas:**
 
 1. **bronze** — lee MySQL local de MasVital, crea tablas `bronze_*` en DuckDB. Las tablas NO llevan prefijo `masvital_` — el tenancy lo da el archivo (`masvital_gold.duckdb`).
 2. **silver** — limpia, deduplica, deriva `business_date`. Calcula embeddings de productos nuevos vía HuggingFace.
-3. **gold** — solo construye los marts habilitados para MasVital (ver §7). Los marts que requieren histórico (forecast, drift, cohortes) se saltan o devuelven dataframe vacío.
+3. **gold** — construye los marts del pipeline. La PWA controla su visibilidad con `enabled_features`; un mart puede tener poca información si falta histórico.
 
-**Tiempo total esperado:** 1-3 min al principio (MasVital tiene pocos datos).
+**Salida del run:** gold completo, artefacto reducido para endpoints de métricas y registro de ejecución. El uploader actualiza R2 y `refresh.ps1` solicita la recarga de caché de la API compartida cuando están configuradas las credenciales de plataforma.
 
 ### 6.3 · Cloudflare R2 · transporte compartido
 
@@ -248,19 +206,21 @@ R2 hace el papel que en otros stacks haría S3 — pero a $0 hasta 10 GB. MotoSh
 **Configuración compartida:**
 - Bucket: `motoshop-gold` (el nombre quedó del primer tenant, no lo cambiamos)
 - Endpoint: `https://4bd1502b7fa3f33d1d3c45ae2d252cfd.r2.cloudflarestorage.com`
-- Objects: `motoshop_gold.duckdb` + `masvital_gold.duckdb`
+- Artefactos por tenant: `{tenant}_gold.duckdb`, `{tenant}_metrics.duckdb` y `{tenant}_pipeline_runs.duckdb`.
 
-Las credenciales R2 son las mismas para ambos PCs (compartidas). Lo único que cambia es el `R2_OBJECT_KEY` en cada `.env`.
+Los PCs comparten el bucket y las credenciales. `R2_OBJECT_KEY` identifica el gold; el uploader genera las claves `_metrics` y `_pipeline_runs` automáticamente.
+
+En Render, `R2_METRICS_ARTIFACT=1` permite servir primero el DuckDB reducido. La API comprueba la fecha del gold y vuelve a descargar el gold cuando sea más nuevo; si no existe el artefacto reducido, usa el gold como respaldo. La ruta de observabilidad carga el DuckDB de ejecuciones por separado.
 
 ### 6.4 · Backend · FastAPI multi-tenant
 
 Vive en `motoshopData/motoshop-app/api/`. **No hay backend separado para MasVital.**
 
-El backend lee el header `X-Tenant` en cada request, valida contra el claim `tenants_allowed` del JWT del usuario, y abre el archivo DuckDB correspondiente (`/tmp/masvital_gold.duckdb`). La cache key de cada query incluye el tenant para evitar cross-tenant leak.
+El backend lee `X-Tenant` en cada request, valida contra `tenants_allowed` del JWT y carga los artefactos R2 del tenant. Con `R2_METRICS_ARTIFACT=1`, las consultas de métricas prefieren `masvital_metrics.duckdb`; el gold completo se usa como fallback o cuando es más reciente. La caché de consultas incluye el tenant para mantener separados los datos.
 
 **Endpoints relevantes:**
 
-- `POST /api/auth/login` — admin/FG28 devuelve `TokenPair` (`access_token`, `refresh_token`, `token_type`, `expires_in`). El `access_token` es un JWT cuyo payload incluye el claim `tenants_allowed: [motoshop, masvital]`. **Importante:** `tenants_allowed` NO viene en el body del response, está embebido en el JWT.
+- `POST /api/auth/login` — credenciales válidas devuelven un `TokenPair` (`access_token`, `refresh_token`, `token_type`, `expires_in`). El JWT incluye el claim `tenants_allowed: [motoshop, masvital]`.
 - `GET /api/auth/me` — con `Authorization: Bearer <access_token>` devuelve `{ username, email, role, tenants_allowed, current_tenant, enabled_features }`. El `current_tenant` y `enabled_features` dependen del header `X-Tenant` enviado (sin header → default `motoshop`).
 - `GET /api/metrics/*` con header `X-Tenant: masvital` — sirve datos del tenant
 
@@ -278,8 +238,8 @@ Vive en [`frontfambus`](https://github.com/javierportillar/frontfambus) (raíz d
 ┌─────────────────┐      ┌──────────────────┐      ┌─────────────────────┐
 │   /login        │      │  /select-tenant  │      │   /  (home)         │
 │                 │      │                  │      │                     │
-│   admin / FG28  │ ───► │  Cards: 2 negs.  │ ───► │  KPIs del tenant    │
-│                 │      │  Clic uno        │      │  activo + sidebar   │
+│ credenciales de │ ───► │  Cards: 2 negs.  │ ───► │  KPIs del tenant    │
+│ usuario         │      │  Clic uno        │      │  activo + sidebar   │
 └─────────────────┘      └──────────────────┘      └─────────────────────┘
 ```
 
@@ -299,9 +259,9 @@ Vive en [`frontfambus`](https://github.com/javierportillar/frontfambus) (raíz d
 │   │      Repuestos moto     │  │      (línea negocio)    │    │
 │   │      Cali, Colombia     │  │      Cali, Colombia     │    │
 │   │                         │  │                         │    │
-│   │  ✓ 18 dashboards        │  │  ✓ 7 dashboards         │    │
-│   │  ✓ Briefing diario      │  │  ⏳ Briefing: 30 días    │    │
-│   │  ✓ Forecast + ABC       │  │  ⏳ Predictivos: 90 días │    │
+│   │  ✓ Funciones del tenant │  │  ✓ Funciones habilitadas│    │
+│   │                         │  │  ⏳ Algunas requieren    │    │
+│   │                         │  │     más histórico        │    │
 │   │                         │  │                         │    │
 │   │  [Entrar →]             │  │  [Entrar →]             │    │
 │   └─────────────────────────┘  └─────────────────────────┘    │
@@ -351,30 +311,30 @@ Vive en [`frontfambus`](https://github.com/javierportillar/frontfambus) (raíz d
 
 ### 6.6 · Capa IA · degradación elegante con poco histórico
 
-El **chat IA con tools** funciona desde el día 1 para MasVital. Las 10 tools del LLM están parametrizadas: cuando una requiere datos que no existen, devuelve mensaje claro al modelo:
+El **chat IA con tools tipadas** usa el contexto del tenant activo. Cuando una consulta necesita un período o histórico que aún no existe, devuelve un aviso en lugar de inventar datos:
 
-| Tool | Día 1 (MasVital) | Día 30+ |
+| Tool | Respuesta con histórico limitado | Con histórico suficiente |
 |---|---|---|
 | `get_kpis_today` | ✅ | ✅ |
 | `get_top_skus(period=day)` | ✅ | ✅ |
-| `get_top_skus(period=month)` | ⚠️ "Aún no hay un mes completo" | ✅ |
+| `get_top_skus(period=month)` | ⚠️ El período puede estar incompleto | ✅ Comparación sobre período completo |
 | `get_inventory_value` | ✅ | ✅ |
-| `get_dormidos` | ⚠️ "Aún no hay productos con 90+ días" | ✅ (día 90) |
+| `get_dormidos` | ⚠️ Requiere ventana de 90 días | ✅ Con la ventana cubierta |
 | `get_alerts_by_urgency` | ✅ | ✅ |
-| `compare_periods` | ⚠️ "Necesito 2 meses para comparar" | ✅ (día 60) |
-| `get_abc_distribution` | ⚠️ "Esperar 30 días" | ✅ (día 30) |
-| `get_forecast_summary` | ⚠️ "Esperar 6 meses" | ✅ (día 180) |
+| `compare_periods` | ⚠️ Puede faltar el período de comparación | ✅ Con períodos comparables |
+| `get_abc_distribution` | ⚠️ La clasificación mejora con histórico representativo | ✅ Con base suficiente |
+| `get_forecast_summary` | ⚠️ Señal limitada | ✅ Con histórico suficiente para el modelo |
 | `get_vendedor_performance` | ✅ si hay vendedores registrados | ✅ |
 
 El LLM redacta una respuesta natural usando las tools que sí funcionan + explica al usuario qué falta acumular.
 
-**Embeddings** se calculan offline en cada run del pipeline (HuggingFace Inference API) para los productos nuevos. Búsqueda híbrida (sinónimos + cosine + keyword) funciona desde el día 1.
+**Embeddings** se calculan offline en cada run del pipeline (HuggingFace Inference API) para los productos nuevos. La búsqueda híbrida combina sinónimos, similitud coseno y coincidencia por texto.
 
-### 6.7 · Telegram bot · activa a los 30 días
+### 6.7 · Telegram bot · configuración actual
 
-Bot del proyecto: el mismo del lado MotoShop. Lo único distinto es el `TELEGRAM_GERENTE_CHAT_ID` específico de MasVital (a definir cuando el gerente de MasVital esté listo).
+Bot compartido con MotoShop. El tenant tiene `briefing.activo: true` y `telegram_chat_id_gerente: null` en `tenants.yaml`. El backend necesita `TELEGRAM_BOT_TOKEN` y `TELEGRAM_CHAT_ID_MASVITAL` configurados en Render.
 
-`briefing-daily.yml` (en `motoshopData/.github/workflows/`) itera por todos los tenants con `briefing.activo: true` en `tenants.yaml`. MasVital arranca con `activo: false`. Cuando el PO lo cambia a `true`, el cron del día siguiente manda briefing dual (uno por tenant).
+`briefing-daily.yml` (en `motoshopData/.github/workflows/`) llama al endpoint por tenant con `BRIEFING_REFRESH_TOKEN`. La configuración está habilitada para MasVital, pero la entrega requiere que Render tenga las variables de Telegram y debe verificarse con una ejecución real.
 
 ### 6.8 · Auto-deploy · GitHub Actions
 
@@ -382,34 +342,26 @@ Reutiliza los workflows de `motoshopData`:
 
 | Workflow | Trigger | Afecta a MasVital? |
 |---|---|---|
-| `briefing-daily.yml` | Cron 06:00 COL | Sí, cuando se active |
-| `vercel-deploy.yml` | Push a `main` de motoshopData | Sí — el frontend es compartido |
+| `briefing-daily.yml` | Cron diario 06:00 COL | Sí, si están configurados `BRIEFING_REFRESH_TOKEN` (GitHub) y las variables de Telegram (Render) |
+| Deploy nativo de Vercel | Push a `frontfambus/main` | Sí — el frontend compartido se despliega desde su propio repo |
+| Render | Integración nativa con `motoshopData/main` | Sí — sirve la API compartida |
 
-**Auto-pull del PC MasVital** se dispara cada 5 min en el propio PC (`infra/auto_pull_and_apply.ps1`). Cuando hacés push a `masvitalData/main`, el PC aplica el cambio en menos de 5 minutos sin intervención humana.
+**Auto-pull del PC MasVital** se dispara cada 5 min en el propio PC (`infra/auto_pull_and_apply.ps1`). Cuando se hace push a `masvitalData/main`, el PC aplica el cambio del pipeline en el siguiente ciclo de auto-pull.
 
 ---
 
 ## 7 · Features habilitadas vs diferidas
 
-| Feature | Día 1 (MasVital recién abierto) | Habilita el día… | Por qué |
+| Feature | Estado configurado hoy | Horizonte o condición | Nota |
 |---|---|---|---|
-| Catálogo de productos | ✅ | día 1 | Existe desde que hay inventario inicial. |
-| Stock por bodega | ✅ | día 1 | Snapshot del MySQL. |
-| Ventas recientes | ✅ | día 1 | Lo que se haya facturado. |
-| Dashboard ventas diarias | ✅ | día 1 | Aunque sean pocos días. |
-| Dashboard inventario | ✅ | día 1 | Valor + por bodega. |
-| Búsqueda híbrida | ✅ | día 1 | Embeddings se calculan en el primer pipeline. |
-| Chat IA con tools | ✅ | día 1 | Tools sin datos devuelven mensaje claro. |
-| Pipeline observability | ✅ | día 1 | Solo verifica que el pipeline corra. |
-| ABC | ⏳ | día 30 | Necesita base mensual para clasificar. |
-| Productos dormidos | ⏳ | día 90 | Definición = sin venta hace ≥90 días. |
-| Cohortes clientes | ⏳ | día 90 | Mes a mes para ver retención. |
-| Briefing Telegram | ⏳ | día 30 | Hay que tener KPIs interesantes para reportar. |
-| Drift de demanda | ⏳ | día 180 | Necesita baseline estable. |
-| Forecast categoría | ⏳ | día 180 | Modelo necesita señal. |
-| Plan de compras | ⏳ | día 180 | Depende de forecast. |
+| Productos, stock, ventas, dashboards diarios e inventario | Habilitados | Datos del MySQL | Features activas en `tenants.yaml`. |
+| Decisiones, análisis y chat IA | Habilitados | Datos disponibles en el tenant | Tools que requieren más historia pueden indicar límites de datos. |
+| Lotes por vencer y conciliación bancaria | Habilitados | ERP/configuración de MasVital | Requieren datos y operación en el nodo local. |
+| ERP transaccional (`erp.enabled`) | Habilitado en config | Requiere permisos MySQL locales y validación operativa | El código de escritura está en `motoshopData`; el ETL sigue siendo solo lectura. |
+| Briefing Telegram | Flag activo | Requiere `TELEGRAM_CHAT_ID_MASVITAL` y una ejecución validada | La config por sí sola no confirma entrega. |
+| ABC, productos dormidos, cohortes, drift, forecast, plan de compras y vendedores | Deshabilitados para MasVital | Activar según histórico y decisión del negocio | Se habilitan por feature en `tenants.yaml`. |
 
-Para habilitar una feature, el PO edita `tenants.yaml` en `motoshopData` y agrega el feature ID a `enabled_features` del tenant `masvital`. Auto-deploy hace el resto.
+Para cambiar una feature, se edita `tenants.yaml` en `motoshopData` y se agrega o retira el feature ID de `enabled_features` para `masvital`. Habilitar una bandera no reemplaza la validación de permisos ni la disponibilidad de datos.
 
 ---
 
@@ -429,7 +381,7 @@ Generadas en runtime, no se persisten en R2:
 | `bronze_facventas` / `_detfventas` | cabecera + detalle ventas |
 | `bronze_auxinventario` | snapshot stock por bodega |
 
-Si el POS de MasVital usa nombres de tabla distintos a sgHermes, el mapeo se documenta en `docs/ADRs/ADR-001-mapeo-pos-masvital.md` (lo escribe Dev Back en Sprint M3.4 con el snapshot que Dev W genera).
+El snapshot confirmado en [`docs/mysql-schema-snapshot.md`](docs/mysql-schema-snapshot.md) muestra que el MySQL de MasVital también corresponde a sgHermes. El mapeo común del pipeline se puede revisar en `pipeline/mysql_source.py`.
 
 ### Silver (limpio, deduplicado, derivado)
 
@@ -444,22 +396,20 @@ Si el POS de MasVital usa nombres de tabla distintos a sgHermes, el mapeo se doc
 | `silver_fact_compras` / `_detalle` | compras al proveedor |
 | `silver_fact_inventario` | snapshot stock |
 
-### Gold (marts que MasVital sirve)
+### Gold (marts de analítica)
 
-Día 1, el archivo `masvital_gold.duckdb` solo tiene los marts habilitados:
+`pipeline/gold.py` construye los marts en cada ejecución. La interfaz los muestra o los oculta según `enabled_features` del tenant; un mart puede existir aunque MasVital todavía no tenga suficiente histórico para producir resultados útiles. El artefacto `masvital_metrics.duckdb` incluye las 16 tablas que consume la API y limita el inventario a los últimos 7 días.
 
-| Mart | Día 1 | Habilita |
+| Mart | Qué representa | Estado de la feature en MasVital |
 |---|---|---|
-| `gold_mart_ventas_diarias_sku` | ✅ | — |
-| `gold_mart_inventario_actual` | ✅ | — |
-| `gold_alertas_quiebre` | ✅ | — |
-| `gold_mart_rotacion_abc` | ⏳ | día 30 |
-| `gold_mart_productos_dormidos` | ⏳ | día 90 |
-| `gold_mart_cohortes_clientes` | ⏳ | día 90 |
-| `gold_alertas_drift` | ⏳ | día 180 |
-| `gold_forecast_categoria` | ⏳ | día 180 |
-| `gold_mart_abc_xyz` | ⏳ | día 180 |
-| `gold_mart_rotacion_promedio` | ⏳ | día 90 |
+| `gold_mart_ventas_diarias_sku` | Ventas por día, producto y bodega | Disponible (`sales`, `ventas-daily`) |
+| `gold_mart_inventario_actual` | Stock y valoración actual | Disponible (`stock`, `inventario`) |
+| `gold_alertas_quiebre` | Productos con riesgo de agotarse | Se calcula en el ETL; la PWA muestra módulos según la configuración del tenant |
+| `gold_mart_rotacion_abc`, `gold_mart_abc_xyz` | Clasificación por contribución/rotación | Ocultos: `abc` no está habilitada |
+| `gold_mart_productos_dormidos` | Productos sin venta reciente | Oculto: `dormidos` no está habilitada |
+| `gold_mart_cohortes_clientes` | Recompra y retención por cohorte | Oculto: `cohortes` no está habilitada |
+| `gold_alertas_drift`, `gold_forecast_categoria` | Cambio de demanda y proyección | Ocultos: `drift` y `forecast` no están habilitadas |
+| `gold_mart_rotacion_promedio` | Rotación promedio de inventario | Se calcula en ETL; acceso sujeto a la configuración del tenant |
 
 ---
 
@@ -477,24 +427,16 @@ Catálogo completo: [`motoshopData/README.md §7`](https://github.com/javierport
 
 Cuando el usuario tiene tenant activo = `masvital`, el sidebar muestra solo las rutas con feature habilitado:
 
-| Ruta | Día 1 (MasVital) | Día 30 | Día 90 | Día 180 |
-|---|---|---|---|---|
-| `/` (home) | ✅ | ✅ | ✅ | ✅ |
-| `/dashboards/ventas` | ✅ | ✅ | ✅ | ✅ |
-| `/dashboards/inventario` | ✅ | ✅ | ✅ | ✅ |
-| `/dashboards/abc` | 🔒 | ✅ | ✅ | ✅ |
-| `/dashboards/dormidos` | 🔒 | 🔒 | ✅ | ✅ |
-| `/cohortes` | 🔒 | 🔒 | ✅ | ✅ |
-| `/drift` | 🔒 | 🔒 | 🔒 | ✅ |
-| `/forecast` | 🔒 | 🔒 | 🔒 | ✅ |
-| `/plan-compras` | 🔒 | 🔒 | 🔒 | ✅ |
-| `/alerts` | ✅ | ✅ | ✅ | ✅ |
-| `/chat` | ✅ | ✅ | ✅ | ✅ |
-| `/products` + `/products/[sku]` | ✅ | ✅ | ✅ | ✅ |
-| `/admin/pipeline` | ✅ | ✅ | ✅ | ✅ |
-| `/profile` | ✅ | ✅ | ✅ | ✅ |
+| Ruta o módulo | Estado de configuración | Permiso/condición |
+|---|---|---|
+| `/`, `/dashboards/ventas`, `/dashboards/inventario` | Habilitados | `sales`, `ventas-summary`, `ventas-daily`, `stock`, `inventario` |
+| `/chat`, `/products`, `/products/[sku]`, `/admin/pipeline`, `/profile` | Habilitados | Depende de la sesión y del tenant activo |
+| `/dashboards/abc`, `/dashboards/dormidos`, `/cohortes` | Ocultos | Activar `abc`, `dormidos` o `cohortes` en `tenants.yaml` |
+| `/drift`, `/forecast`, `/plan-compras` | Ocultos | Activar `drift`, `forecast` o `plan-compras` en `tenants.yaml` |
+| `/pos`, `/pos/caja`, `/pos/facturas` | ERP habilitado | Los botones y operaciones dependen de `erp-invoicing`, `erp-cash` y `erp-anulaciones` |
+| `/dashboards/movimientos` | Disponible en el frontend | Requiere acceso autenticado al ERP y sus datos |
 
-🔒 = ruta oculta del sidebar + empty state "No disponible aún" si se accede por URL manual.
+La visibilidad de dashboards se gobierna por `enabled_features`; las páginas del ERP además requieren los permisos del usuario (`erp-invoicing`, `erp-cash`, `erp-anulaciones`). El backend local y los grants MySQL deben estar listos para completar operaciones.
 
 ---
 
@@ -510,7 +452,7 @@ sequenceDiagram
     participant R as Route Handler
     participant A as FastAPI
 
-    U->>W: admin / FG28
+    U->>W: Envía credenciales de acceso
     W->>R: POST /api/auth/login
     R->>A: POST /api/auth/login
     A-->>R: TokenPair (access_token JWT con<br/>claim tenants_allowed: [motoshop, masvital])
@@ -539,7 +481,7 @@ sequenceDiagram
     participant R as R2 (motoshop-gold)
     participant A as FastAPI Render
 
-    S->>P: Cada 30 min<br/>(07:00-19:30 local)
+    S->>P: Según Task Scheduler<br/>(config en repo)
     P->>M: SELECT bronze tables
     M-->>P: rows
     P->>D: INSERT bronze_*
@@ -548,11 +490,13 @@ sequenceDiagram
     H-->>P: vectores 384d
     P->>D: UPDATE silver_dim_producto.embedding
     P->>D: build gold (marts habilitados)
-    P->>R: upload masvital_gold.duckdb
-    Note over A: Próximo cold-start<br/>baja R2 → /tmp
+    P->>R: publica masvital_gold.duckdb
+    P->>P: construye masvital_metrics.duckdb
+    P->>R: publica metrics + pipeline_runs
+    P->>A: solicita refresco opcional de caché
 ```
 
-### 11.3 · Q&A chat con datos limitados (MasVital día 5)
+### 11.3 · Q&A chat cuando falta histórico
 
 ```mermaid
 sequenceDiagram
@@ -568,9 +512,9 @@ sequenceDiagram
     A->>L: messages + tools schema
     L-->>A: tool_call get_top_skus(period=month)
     A->>D: query ventas mes
-    D-->>A: solo 5 días de datos
-    A->>L: tool_result { warning: "negocio recién abierto, solo 5 días", items: [...] }
-    L-->>A: "MasVital lleva 5 días abierto. Hasta ahora el top vendido es X..."
+    D-->>A: histórico disponible para el período
+    A->>L: resultados + aviso si falta histórico
+    L-->>A: respuesta con el rango real disponible
     A-->>W: respuesta natural
     W-->>U: render con contexto claro
 ```
@@ -581,23 +525,27 @@ sequenceDiagram
 
 ### Backend Render — sin cambios para MasVital
 
-El mismo servicio Render que sirve MotoShop sirve MasVital. La única diferencia: cada request lleva `X-Tenant`. Render baja del R2 los DuckDBs que necesite (`masvital_gold.duckdb` al primer request del tenant).
+El mismo servicio Render que sirve MotoShop sirve MasVital. Cada request analítico lleva `X-Tenant`. Render carga los artefactos de ese tenant en caché; con `R2_METRICS_ARTIFACT=1` sirve primero `masvital_metrics.duckdb` y usa el gold completo como fallback o cuando el gold sea más reciente. La observabilidad consulta el DuckDB de pipeline runs.
 
 ### Frontend Vercel — sin cambios para MasVital
 
-La misma PWA. Tras Sprint M2, el picker post-login es la entrada universal.
+La misma PWA, desplegada desde `frontfambus/main`. El picker post-login muestra los tenants autorizados y el menú cambia según las features de MasVital.
 
 ### Cloudflare R2 — sin cambios
 
-Mismo bucket, mismas credenciales. Solo se agrega el objeto `masvital_gold.duckdb`.
+Mismo bucket y credenciales. MasVital publica `{tenant}_gold.duckdb`, `{tenant}_metrics.duckdb` y `{tenant}_pipeline_runs.duckdb`.
+
+### ERP local y POS transaccional
+
+El ERP comparte el código de `motoshopData` y el frontend de `frontfambus`; `erp.enabled: true` está configurado para MasVital. El ETL de este repo sigue siendo SELECT-only. La API local procesa las escrituras del POS y las anulaciones. La anulación requiere aplicar la migración [`F8-005-grant_app_writer_annulment.sql`](https://github.com/javierportillar/motoshopData/blob/main/infra/migrations/F8-005-grant_app_writer_annulment.sql) en la base local; validar una factura y una anulación reales en cada tenant sigue pendiente.
 
 ### PC Windows MasVital
 
 | Item | Detalle |
 |---|---|
-| Path repo | `C:\Users\MasVital\Documents\masvitalData` (sugerido) |
+| Path repo | `C:\Users\ProDesk\Documents\javdevmasv\masvitalData` (según `PENDIENTES.md`) |
 | Python | 3.11+ con pymysql, duckdb, boto3, httpx, huggingface-hub |
-| Task Scheduler refresh | Trigger 30 min entre 07:00-19:30 hora local → `infra/refresh.ps1` |
+| Task Scheduler refresh | Cada 30 min según `infra/setup_scheduled_tasks.ps1` → `infra/refresh.ps1` |
 | Task Scheduler auto-pull | Trigger 5 min → `infra/auto_pull_and_apply.ps1` |
 | Task Scheduler backup | Trigger 02:00 diario → `infra/backup_mysql.ps1` |
 | MySQL local | `localhost:3306`, usuario `api_read` SELECT-only |
@@ -615,7 +563,7 @@ Agregar MasVital NO cambia la cuenta de costos. Verificación:
 | R2 Free | ~50 MB + 5k ops | ~100 MB + 10k ops | ✅ 10 GB + 1M Class A + 10M Class B |
 | HuggingFace | ~50 SKUs nuevos/mes | ~150 (suma 2 negocios) | ✅ generoso |
 | GitHub Actions | ~60 min/mes | ~80 min/mes | ✅ 2000 min |
-| Telegram Bot | 1 msg/día | 2 msg/día (cuando active) | ✅ sin límite |
+| Telegram Bot | 1 msg/día | Hasta 2 msg/día si se confirma la entrega dual | ✅ sin límite |
 | **Total infra recurrente** | **$0/mes** | **$0/mes** | ✅ se mantiene |
 
 ---
@@ -635,20 +583,17 @@ Plantilla completa: [`.env.example`](.env.example).
 | `R2_SECRET_ACCESS_KEY` | secret | compartida | mismas |
 | `R2_BUCKET` | str | compartido | `motoshop-gold` |
 | `R2_OBJECT_KEY` | str | ✅ | `masvital_gold.duckdb` |
+| `METRICS_DB_PATH` | path | local | `out/masvital_metrics.duckdb` |
 | `HF_API_TOKEN` | secret | compartida | mismo token |
 | `LOCAL_DB_PATH` | path | local | `C:\...\masvital_gold.duckdb` |
 | `PLATFORM_API_URL` | url | compartida | `https://api.fragloesja.uk` |
+| `PLATFORM_ADMIN_USER` / `PLATFORM_ADMIN_PASSWORD` | secret | por nodo | Solicitan el refresh opcional de la caché de API |
 
 ---
 
 ## 15 · Quickstart Dev W
 
-Si sos Dev W y querés arrancar ya, andá a [`INICIAR_DEV_W.md`](INICIAR_DEV_W.md). Son 14 pasos en orden, ~3-5 horas. Lo único que necesitás antes:
-
-- [ ] PO confirmó las 7 cosas de [`PENDIENTES.md`](PENDIENTES.md) §🟥
-- [ ] Dev Back terminó Sprint M3.3-M3.5 (pipeline + scripts PS1 poblados en este repo)
-- [x] Sprint M1 backend multi-tenant en prod
-- [ ] Sprint M2 frontend tenant picker en prod
+El setup inicial del PC ya se completó. Para mantenimiento o reinstalación, seguí [`INICIAR_DEV_W.md`](INICIAR_DEV_W.md) y consulta [`PENDIENTES.md`](PENDIENTES.md) para los asuntos operativos que siguen abiertos.
 
 ---
 
@@ -665,15 +610,12 @@ masvitalData/
 ├── .env.example                    Plantilla de variables
 ├── .gitignore
 ├── docs/
-│   ├── sprint-m3-onboarding.md     Detalle del Sprint M3 (este repo)
-│   └── ADRs/                       Decisiones específicas del PC MasVital
-├── pipeline/                       (puebla Dev Back en M3.3)
-│   └── README.md
-├── infra/                          (puebla Dev Back en M3.5)
-│   ├── README.md
-│   └── logs/
-└── scripts/                        (puebla Dev Back en M3.3)
-    └── README.md
+│   ├── sprint-m3-onboarding.md     Contexto de onboarding
+│   └── mysql-schema-snapshot.md    Esquema confirmado de sgHermes
+├── pipeline/                       ETL Bronze → Silver → Gold
+├── infra/                          Refresh, auto-pull, backups y tareas Windows
+├── scripts/                        Publicación R2, metrics y pipeline runs
+└── tests/                          Pruebas del pipeline y mapeo
 ```
 
 ---
@@ -684,9 +626,9 @@ masvitalData/
 |---|---|---|---|
 | **Product Owner (PO)** | Javier (humano) | Confirma bloqueantes de `PENDIENTES.md`, valida UX y briefing dual. | NO toca el PC Windows. NO escribe código. |
 | **Reviewer / Arquitecto** | Agente IA reviewer | Gates M1-M4 con tests cURL, audita trazabilidad, valida $0/mes. | NO implementa sin handoff. |
-| **Dev Back** | Agente IA dev | Sprint M1 en motoshopData + Sprint M3.3-M3.5 en este repo (pipeline + scripts PS1). | NO opera el PC físico. |
-| **Dev Front** | Agente IA dev | Sprint M2 en motoshopData (tenant picker + feature gating). | NO toca este repo. |
-| **Dev W (PC MasVital)** | Agente IA dev | Sprint M3 setup del PC: instalación, `.env`, Task Scheduler, validación 24h. | NO toma decisiones arquitectónicas. NO valida producto. |
+| **Dev Back** | Agente IA dev | Mantiene la API compartida y el pipeline de este repo; M1 y M3.3 están cerrados. | NO opera el PC físico. |
+| **Dev Front** | Agente IA dev | Mantiene el frontend compartido en `frontfambus`, incluido tenant picker y POS web. | NO opera el PC físico. |
+| **Dev W (PC MasVital)** | Agente IA dev | Mantiene `.env`, Task Scheduler, auto-pull, pipeline y backups en el PC MasVital. | NO toma decisiones arquitectónicas. NO valida producto. |
 
 Reglas formales por rol en [`INICIAR_DEV_W.md`](INICIAR_DEV_W.md), [`INICIAR_DEV_BACK.md`](INICIAR_DEV_BACK.md), [`INICIAR_REVIEWER.md`](INICIAR_REVIEWER.md).
 
@@ -696,13 +638,12 @@ Reglas formales por rol en [`INICIAR_DEV_W.md`](INICIAR_DEV_W.md), [`INICIAR_DEV
 
 | Fase | Estado | Qué entrega |
 |---|---|---|
-| **M1 — Backend multi-tenant** | ✅ Hecho (Dev Back, jun 2026) | Backend en `motoshopData` acepta `X-Tenant`, tenants.yaml, JWT multi-tenant, DuckDB parametrizado, 47 tests. Commit `ffa5bde` en main. |
-| **M2 — Frontend tenant picker** | ⬜ Bloqueado por M1 | PWA en `motoshopData` con `/select-tenant` |
-| **M3 — Onboarding MasVital** | ⬜ Bloqueado por M1+M2 | Este repo poblado, PC corriendo, primer DuckDB en R2 |
-| **M4 — Trazabilidad cross-tenant** | ⬜ Bloqueado por M3 | `/admin/pipeline?tenant=`, `/admin/llm-cost`, audit log |
-| **Día 30 — ABC + Briefing** | ⬜ Auto | Cambiar `enabled_features` y `briefing.activo` en tenants.yaml |
-| **Día 90 — Dormidos + Cohortes** | ⬜ Auto | Idem |
-| **Día 180 — Forecast + Drift + Plan-compras** | ⬜ Auto | Idem |
+| **M1 — Backend multi-tenant** | ✅ Completado | API compartida en `motoshopData`, `X-Tenant`, configuración por tenant y aislamiento de DuckDB. |
+| **M2 — Frontend multi-tenant** | ✅ Completado | PWA compartida en `frontfambus`, selector de tenant y filtrado de funciones. |
+| **M3 — Onboarding MasVital** | ✅ Completado | ETL, PC Windows, tareas programadas, auto-pull y publicación a R2; operación activa según `PENDIENTES.md`. |
+| **POS web, verificación bancaria, comprobantes y anulaciones** | ✅ Implementado en repos compartidos | Frontend en `frontfambus`, API transaccional en `motoshopData`; falta validar factura y anulación reales en cada tenant. |
+| **M4 — Trazabilidad cross-tenant** | ⏳ Pendiente, no bloquea operación | Filtros de tenant en observabilidad/admin y audit log según el backlog del sprint. |
+| **Features que dependen de histórico** | ⏳ Deshabilitadas para MasVital | ABC, dormidos, cohortes, drift, forecast, plan de compras y vendedores; activar según datos y decisión operativa. |
 
 ---
 
